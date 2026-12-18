@@ -79,8 +79,9 @@ mkdir -p "$dest"
 lipo -create "$work/b-arm64/bin/whisper-server" "$work/b-x86_64/bin/whisper-server" -output "$dest/whisper-server"
 chmod 755 "$dest/whisper-server"
 codesign --force -s - "$dest/whisper-server"
-# Statically linked: only system libraries and frameworks may be left to load.
-if otool -L "$dest/whisper-server" | tail -n +2 | grep -v -e '^[[:space:]]*/usr/lib/' -e '^[[:space:]]*/System/Library/'; then
+# Statically linked: only system libraries and frameworks may be left to load, in either half.
+# otool heads each half's list with a line ending in ":".
+if otool -L -arch all "$dest/whisper-server" | grep -v -e ':$' -e '^[[:space:]]*/usr/lib/' -e '^[[:space:]]*/System/Library/'; then
   echo "whisper-server links a library that isn't part of macOS (above)." >&2
   exit 1
 fi
