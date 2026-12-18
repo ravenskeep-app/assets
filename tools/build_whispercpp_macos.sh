@@ -92,7 +92,8 @@ if [ -n "$zip" ]; then
   mkdir -p "$(dirname "$zip")"
   zip="$(cd "$(dirname "$zip")" && pwd)/$(basename "$zip")"
   rm -f "$zip"
-  (cd "$dest" && zip -X -q "$zip" whisper-server LICENSE-whisper.cpp.txt)
+  # zip takes options from $ZIP and $ZIPOPT, which a caller may have set for its own use.
+  (cd "$dest" && env -u ZIP -u ZIPOPT zip -X -q "$zip" whisper-server LICENSE-whisper.cpp.txt)
   hash="$(shasum -a 256 "$zip" | cut -d' ' -f1)"
   echo "$hash  $(basename "$zip")" > "$zip.sha256"
   echo "Zipped to $zip (sha256 $hash, $(stat -f %z "$zip") bytes)"
