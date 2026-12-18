@@ -1,0 +1,179 @@
+name: whisper.cpp (Metal, macOS universal)
+
+# Builds whisper.cpp's whisper-server for macOS and saves it as a draft release, for
+# RavensKeep's Settings > AI > Install whisper.cpp button on a Mac. One universal program:
+# arm64 with Metal (its shaders embedded), x86_64 on the processor, statically linked and
+# signed ad hoc. Test the zip from the draft, publish the draft, then pin its version and
+# SHA-256 in the app. The app refuses any download that doesn't match the pin, so a
+# published release is never changed: rebuild under a higher build number.
+#
+# Its releases are whispercpp-metal-<version>, apart from the Windows build's
+# whispercpp-<version>, because a published release never changes.
+#
+# Pull requests that change the build only build it, and keep the zip as a run artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_cpp:
+        description: whisper.cpp tag to build
+        default: v1.9.5
+        required: true
+      build:
+        description: Build number. Raise it to rebuild a version that already has a published release.
+        default: "1"
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/whispercpp-macos.yml
+      - tools/build_whispercpp_macos.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: whispercpp-macos-${{ github.event_name }}-${{ inputs.whisper_cpp || github.ref }}
+  cancel-in-progress: false
+
+env:
+  WHISPER_CPP: ${{ inputs.whisper_cpp || 'v1.9.5' }}
+  BUILD_NUMBER: ${{ inputs.build || '1' }}
+
+jobs:
+  build:
+    # Apple Silicon. The x86_64 half is cross-compiled; the arm64 half is run below.
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.names.outputs.version }}
+      release: ${{ steps.names.outputs.release }}
+      zip: ${{ steps.names.outputs.zip }}
+      commit: ${{ steps.build.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Name the release
+        id: names
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$WHISPER_CPP" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "whisper_cpp must be an upstream tag like v1.9.5, not '$WHISPER_CPP'." >&2; exit 1; }
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "build must be a whole number from 1, not '$BUILD_NUMBER'." >&2; exit 1; }
+          # Build 1 keeps the plain upstream tag, so the names match the release the app expects.
+          if [ "$BUILD_NUMBER" = 1 ]; then version="$WHISPER_CPP"; else version="$WHISPER_CPP-b$BUILD_NUMBER"; fi
+          release="whispercpp-metal-$version"
+          zip="whispercpp-metal-$version-macos-universal.zip"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$(gh release view "$release" -R "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft == false' 2>/dev/null || true)" = true ]; then
+              echo "$release is already published. Run again with a higher build number." >&2
+              exit 1
+            fi
+          fi
+          { echo "version=$version"; echo "release=$release"; echo "zip=$zip"; } >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        id: build
+        env:
+          ZIP: out/${{ steps.names.outputs.zip }}
+        run: |
+          set -euo pipefail
+          tools/build_whispercpp_macos.sh --tag "$WHISPER_CPP" --work "$RUNNER_TEMP/w" --dest out/whispercpp --zip "$ZIP"
+          echo "commit=$(git -C "$RUNNER_TEMP/w/w" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Check the program
+        run: |
+          set -euo pipefail
+          exe=out/whispercpp/whisper-server
+          [ "$(lipo -archs "$exe")" = "x86_64 arm64" ]
+          codesign --verify --verbose "$exe"
+          # Both halves need macOS 14.4, RavensKeep's minimum, and no newer.
+          for arch in arm64 x86_64; do
+            [ "$(otool -l -arch "$arch" "$exe" | awk '/LC_BUILD_VERSION/{found=1} found && /minos/{print $2; exit}')" = 14.4 ]
+          done
+          # The arm64 half has Metal; it runs here, on Apple Silicon.
+          otool -L -arch arm64 "$exe" | grep -q Metal.framework
+          "$exe" --help > /dev/null
+
+      - name: Attest build provenance
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/${{ steps.names.outputs.zip }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.names.outputs.release }}
+          path: |
+            out/${{ steps.names.outputs.zip }}
+            out/${{ steps.names.outputs.zip }}.sha256
+          if-no-files-found: error
+
+  draft-release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.release }}
+
+      - name: Save as a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          RELEASE: ${{ needs.build.outputs.release }}
+          ZIP: ${{ needs.build.outputs.zip }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          sha256sum -c "$ZIP.sha256"
+          hash=$(cut -d' ' -f1 "$ZIP.sha256")
+          size=$(stat -c %s "$ZIP")
+          notes=$(cat <<EOF
+          whisper.cpp $WHISPER_CPP \`whisper-server\` for macOS 14.4 or later, one universal program: Metal on Apple Silicon, the processor on Intel Macs. RavensKeep downloads it from Settings > AI > Install whisper.cpp.
+
+          Built from [ggml-org/whisper.cpp@$WHISPER_CPP]($GITHUB_SERVER_URL/ggml-org/whisper.cpp/tree/$COMMIT) (commit \`$COMMIT\`) by [this workflow run]($RUN_URL). Statically linked, and signed ad hoc.
+
+          | File | Bytes | SHA-256 |
+          | --- | --- | --- |
+          | \`$ZIP\` | $size | \`$hash\` |
+
+          Check that a download came from this repository's workflow:
+
+          \`\`\`
+          gh attestation verify $ZIP -R $GH_REPO
+          \`\`\`
+
+          whisper.cpp is MIT licensed; its license is in the zip as \`LICENSE-whisper.cpp.txt\`.
+          EOF
+          )
+          title="whisper.cpp $VERSION (Metal, macOS universal)"
+          # A draft exists only for people with write access, so the token sees it; a
+          # published release was already refused by the build job.
+          if [ "$(gh release view "$RELEASE" --json isDraft --jq .isDraft 2>/dev/null || true)" = "true" ]; then
+            gh release upload "$RELEASE" "$ZIP" "$ZIP.sha256" --clobber
+            gh release edit "$RELEASE" --title "$title" --notes "$notes"
+          else
+            gh release create "$RELEASE" "$ZIP" "$ZIP.sha256" --draft --latest=false \
+              --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi
+          url=$(gh release view "$RELEASE" --json url --jq .url)
+          {
+            echo "### Draft release: $RELEASE"
+            echo
+            echo "Test it, publish it at $url, then pin it in the app's build.dart:"
+            echo
+            echo '```dart'
+            echo "const macBuildVersion = '$VERSION';"
+            echo "const macBuildSha256 = '$hash';"
+            echo "const macBuildApproxMb = $(( (size + 999999) / 1000000 ));"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
